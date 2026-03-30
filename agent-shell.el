@@ -1721,6 +1721,14 @@ COMMAND, when present, may be a shell command string or an argv vector."
            (agent-shell--update-usage-from-notification
             :state state
             :acp-update (map-nested-elt acp-notification '(params update)))
+           (when (and agent-shell-show-usage-at-turn-end
+                      (agent-shell--usage-has-data-p (map-elt state :usage)))
+             (agent-shell--update-fragment
+              :state state
+              :block-id (format "%s-usage" (map-elt state :request-count))
+              :label-left "Usage"
+              :body (agent-shell--format-usage (map-elt state :usage) t)
+              :prefix "\n\n"))
            ;; Update header to reflect new context usage indicator
            (agent-shell--update-header-and-mode-line)
            ;; Note: This is session-level state, no need to set :last-entry-type
@@ -4741,7 +4749,10 @@ If FILE-PATH is not an image, returns nil."
                    (map-put! (agent-shell--state) :tool-calls nil)
                    ;; Extract usage information from response
                    (when (map-elt acp-response 'usage)
-                     (agent-shell--save-usage :state (agent-shell--state) :acp-usage (map-elt acp-response 'usage)))
+                     (agent-shell--save-usage
+                      :state (agent-shell--state)
+                      :acp-usage (map-elt acp-response 'usage)
+                      :acp-meta (map-elt acp-response '_meta)))
                    (let ((success (equal (map-elt acp-response 'stopReason)
                                          "end_turn")))
                      ;; Display usage box at end of turn if enabled and data available

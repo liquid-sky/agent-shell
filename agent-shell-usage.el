@@ -60,22 +60,29 @@ Only appears when the ACP server provides usage information."
                  (const :tag "Detailed" detailed))
   :group 'agent-shell)
 
-(cl-defun agent-shell--save-usage (&key state acp-usage)
+(defun agent-shell--usage-alist-set (usage-state key value)
+  "Set KEY to VALUE in USAGE-STATE and return the updated alist."
+  (setf (alist-get key usage-state nil nil #'eq) value)
+  usage-state)
+
+(cl-defun agent-shell--save-usage (&key state acp-usage acp-meta)
   "Update usage STATE from PromptResponse ACP-USAGE field.
 Extracts cumulative token counts from the response."
   (let ((usage-state (map-elt state :usage)))
     (when-let ((total (map-elt acp-usage 'totalTokens)))
-      (map-put! usage-state :total-tokens total))
+      (setq usage-state (agent-shell--usage-alist-set usage-state :total-tokens total)))
     (when-let ((input (map-elt acp-usage 'inputTokens)))
-      (map-put! usage-state :input-tokens input))
+      (setq usage-state (agent-shell--usage-alist-set usage-state :input-tokens input)))
     (when-let ((output (map-elt acp-usage 'outputTokens)))
-      (map-put! usage-state :output-tokens output))
+      (setq usage-state (agent-shell--usage-alist-set usage-state :output-tokens output)))
     (when-let ((thought (map-elt acp-usage 'thoughtTokens)))
-      (map-put! usage-state :thought-tokens thought))
+      (setq usage-state (agent-shell--usage-alist-set usage-state :thought-tokens thought)))
     (when-let ((cached-read (map-elt acp-usage 'cachedReadTokens)))
-      (map-put! usage-state :cached-read-tokens cached-read))
+      (setq usage-state (agent-shell--usage-alist-set usage-state :cached-read-tokens cached-read)))
     (when-let ((cached-write (map-elt acp-usage 'cachedWriteTokens)))
-      (map-put! usage-state :cached-write-tokens cached-write))
+      (setq usage-state (agent-shell--usage-alist-set usage-state :cached-write-tokens cached-write)))
+    (when-let ((rate-limits (agent-shell--extract-rate-limits acp-meta)))
+      (setq usage-state (agent-shell--usage-alist-set usage-state :rate-limits rate-limits)))
     (map-put! state :usage usage-state)))
 
 (cl-defun agent-shell--update-usage-from-notification (&key state acp-update)
@@ -83,15 +90,98 @@ Extracts cumulative token counts from the response."
 Extracts context window and cost information from usage_update notification."
   (let ((usage-state (map-elt state :usage)))
     (when-let ((used (map-elt acp-update 'used)))
-      (map-put! usage-state :context-used used))
+      (setq usage-state (agent-shell--usage-alist-set usage-state :context-used used)))
     (when-let ((size (map-elt acp-update 'size)))
-      (map-put! usage-state :context-size size))
+      (setq usage-state (agent-shell--usage-alist-set usage-state :context-size size)))
     (when-let ((cost (map-elt acp-update 'cost)))
       (when-let ((amount (map-elt cost 'amount)))
-        (map-put! usage-state :cost-amount amount))
+        (setq usage-state (agent-shell--usage-alist-set usage-state :cost-amount amount)))
       (when-let ((currency (map-elt cost 'currency)))
-        (map-put! usage-state :cost-currency currency)))
+        (setq usage-state (agent-shell--usage-alist-set usage-state :cost-currency currency))))
+    (when-let ((rate-limits (agent-shell--extract-rate-limits (map-elt acp-update '_meta))))
+      (setq usage-state (agent-shell--usage-alist-set usage-state :rate-limits rate-limits)))
     (map-put! state :usage usage-state)))
+
+(defun agent-shell--extract-rate-limits (meta)
+  "Extract rate limits from META."
+  (when-let ((rate-limits (and meta (map-elt meta 'codexAcpRateLimits))))
+    (delq nil
+          (list
+           (agent-shell--rate-limit-entry
+            :window (map-elt rate-limits 'primary)
+            :fallback-label "5h")
+           (agent-shell--rate-limit-entry
+            :window (map-elt rate-limits 'secondary)
+            :fallback-label "Weekly")))))
+
+(cl-defun agent-shell--rate-limit-entry (&key window fallback-label)
+  "Build a display entry from rate limit WINDOW using FALLBACK-LABEL."
+  (when window
+    (list
+     (cons :label
+           (agent-shell--rate-limit-label
+            (map-elt window 'windowMinutes)
+            fallback-label))
+     (cons :remaining-percent
+           (max 0.0 (- 100.0 (or (map-elt window 'usedPercent) 0.0))))
+     (cons :resets-at
+           (agent-shell--rate-limit-reset-label (map-elt window 'resetsAt))))))
+
+(defun agent-shell--rate-limit-label (window-minutes fallback-label)
+  "Return a display label for WINDOW-MINUTES or FALLBACK-LABEL."
+  (cond
+   ((null window-minutes) fallback-label)
+   ((= window-minutes 10080) "Weekly")
+   ((and (> window-minutes 0) (= (% window-minutes 60) 0))
+    (format "%dh" (/ window-minutes 60)))
+   (t (format "%dm" window-minutes))))
+
+(defun agent-shell--rate-limit-reset-label (resets-at)
+  "Format RESETS-AT epoch seconds for display."
+  (when resets-at
+    (let* ((reset-time (seconds-to-time resets-at))
+           (now (current-time))
+           (same-day (string=
+                      (format-time-string "%Y-%m-%d" reset-time)
+                      (format-time-string "%Y-%m-%d" now))))
+      (format-time-string (if same-day "%-I:%M %p" "%b %-d") reset-time))))
+
+(defun agent-shell--format-rate-limits (usage &optional multiline)
+  "Format rate limit rows from USAGE.
+When MULTILINE is non-nil, returns multiple indented lines."
+  (when-let ((limits (map-elt usage :rate-limits)))
+    (let ((rows
+           (mapcar
+            (lambda (limit)
+              (format "%s %s%% left%s"
+                      (map-elt limit :label)
+                      (format "%.0f" (or (map-elt limit :remaining-percent) 0.0))
+                      (if-let ((resets-at (map-elt limit :resets-at)))
+                          (format " · %s" resets-at)
+                        "")))
+            limits)))
+      (if multiline
+          (concat
+           "\n"
+           (propertize "  Limits: "
+                       'face 'font-lock-comment-face
+                       'font-lock-face 'font-lock-comment-face)
+           (car rows)
+           (mapconcat
+            (lambda (row)
+              (concat "\n"
+                      (propertize "          "
+                                  'face 'font-lock-comment-face
+                                  'font-lock-face 'font-lock-comment-face)
+                      row))
+            (cdr rows)
+            ""))
+        (concat
+         " "
+         (propertize "Limits: "
+                     'face 'font-lock-comment-face
+                     'font-lock-face 'font-lock-comment-face)
+         (string-join rows " · "))))))
 
 (defun agent-shell--format-number-compact (num)
   "Format NUM compactly with k/m/b suffixes."
@@ -167,7 +257,8 @@ When MULTILINE is non-nil, format as right-aligned labeled rows."
             "$")
           (if (and (map-elt usage :cost-amount) (> (map-elt usage :cost-amount) 0))
               (format "%.2f" (map-elt usage :cost-amount))
-            "0.00"))))
+            "0.00")))
+        (rate-limits (agent-shell--format-rate-limits usage multiline)))
     (if multiline
         (concat
          (propertize " Context: "
@@ -181,7 +272,8 @@ When MULTILINE is non-nil, format as right-aligned labeled rows."
          (propertize "    Cost: "
                      'face 'font-lock-comment-face
                      'font-lock-face 'font-lock-comment-face)
-         cost)
+         cost
+         rate-limits)
       (concat
        (propertize "Context: "
                    'face 'font-lock-comment-face
@@ -194,7 +286,8 @@ When MULTILINE is non-nil, format as right-aligned labeled rows."
        (propertize "Cost: "
                    'face 'font-lock-comment-face
                    'font-lock-face 'font-lock-comment-face)
-       cost))))
+       cost
+       rate-limits))))
 
 (defun agent-shell--context-usage-face (percentage)
   "Return the face for context usage at PERCENTAGE.
