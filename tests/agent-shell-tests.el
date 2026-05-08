@@ -1138,6 +1138,133 @@ code block content
       (should (= (length received-events) 1))
       (should (equal (map-elt (nth 0 received-events) :event) 'prompt-ready)))))
 
+(ert-deftest agent-shell-idle-event-fires-after-timeout-test ()
+  "Test that idle event fires after timeout following a trigger event."
+  (with-temp-buffer
+    (let ((agent-shell--state (list (cons :buffer (current-buffer))
+                                    (cons :event-subscriptions nil)
+                                    (cons :idle-timer nil)))
+          (agent-shell-idle-timeout 0.01)
+          (fired nil))
+      (cl-letf (((symbol-function 'agent-shell--state)
+                 (lambda () agent-shell--state)))
+        (agent-shell-subscribe-to
+         :shell-buffer (current-buffer)
+         :event 'idle
+         :on-event (lambda (_event) (setq fired t)))
+        (agent-shell--start-idle-timer :event 'permission-request)
+        (sit-for 0.05)
+        (should fired)))))
+
+(ert-deftest agent-shell-idle-event-does-not-fire-immediately-test ()
+  "Test that idle event does not fire synchronously."
+  (with-temp-buffer
+    (let ((agent-shell--state (list (cons :buffer (current-buffer))
+                                    (cons :event-subscriptions nil)
+                                    (cons :idle-timer nil)))
+          (agent-shell-idle-timeout 999)
+          (fired nil))
+      (cl-letf (((symbol-function 'agent-shell--state)
+                 (lambda () agent-shell--state)))
+        (agent-shell-subscribe-to
+         :shell-buffer (current-buffer)
+         :event 'idle
+         :on-event (lambda (_event) (setq fired t)))
+        (agent-shell--start-idle-timer :event 'permission-request)
+        (should-not fired)))))
+
+(ert-deftest agent-shell-idle-event-cancelled-by-activity-test ()
+  "Test that activity cancels the idle timer."
+  (with-temp-buffer
+    (let ((agent-shell--state (list (cons :buffer (current-buffer))
+                                    (cons :event-subscriptions nil)
+                                    (cons :idle-timer nil)))
+          (agent-shell-idle-timeout 0.01)
+          (fired nil))
+      (cl-letf (((symbol-function 'agent-shell--state)
+                 (lambda () agent-shell--state)))
+        (agent-shell-subscribe-to
+         :shell-buffer (current-buffer)
+         :event 'idle
+         :on-event (lambda (_event) (setq fired t)))
+        (agent-shell--start-idle-timer :event 'permission-request)
+        (agent-shell--cancel-idle-timer)
+        (sit-for 0.05)
+        (should-not fired)))))
+
+(ert-deftest agent-shell-idle-event-rearms-on-new-trigger-test ()
+  "Test that re-firing a trigger event restarts the idle timer."
+  (with-temp-buffer
+    (let ((agent-shell--state (list (cons :buffer (current-buffer))
+                                    (cons :event-subscriptions nil)
+                                    (cons :idle-timer nil)))
+          (agent-shell-idle-timeout 0.05)
+          (count 0))
+      (cl-letf (((symbol-function 'agent-shell--state)
+                 (lambda () agent-shell--state)))
+        (agent-shell-subscribe-to
+         :shell-buffer (current-buffer)
+         :event 'idle
+         :on-event (lambda (_event) (setq count (1+ count))))
+        (agent-shell--start-idle-timer :event 'permission-request)
+        (sit-for 0.02)
+        (agent-shell--start-idle-timer :event 'permission-request)
+        (sit-for 0.08)
+        (should (= count 1))))))
+
+(ert-deftest agent-shell-idle-event-defaults-to-30-when-nil-test ()
+  "Test that idle timer falls back to 30 seconds when timeout is nil."
+  (with-temp-buffer
+    (let ((agent-shell--state (list (cons :buffer (current-buffer))
+                                    (cons :event-subscriptions nil)
+                                    (cons :idle-timer nil)))
+          (agent-shell-idle-timeout nil))
+      (cl-letf (((symbol-function 'agent-shell--state)
+                 (lambda () agent-shell--state)))
+        (agent-shell--start-idle-timer :event 'permission-request)
+        (should (timerp (map-elt agent-shell--state :idle-timer)))))))
+
+(ert-deftest agent-shell-idle-event-per-event-timeout-test ()
+  "Test that idle timer uses per-event timeout from alist."
+  (with-temp-buffer
+    (let ((agent-shell--state (list (cons :buffer (current-buffer))
+                                    (cons :event-subscriptions nil)
+                                    (cons :idle-timer nil)))
+          (agent-shell-idle-timeout '((permission-request . 0.01)
+                                      (turn-complete . 999)))
+          (fired nil))
+      (cl-letf (((symbol-function 'agent-shell--state)
+                 (lambda () agent-shell--state)))
+        (agent-shell-subscribe-to
+         :shell-buffer (current-buffer)
+         :event 'idle
+         :on-event (lambda (_event) (setq fired t)))
+        (agent-shell--start-idle-timer :event 'permission-request)
+        (sit-for 0.05)
+        (should fired)))))
+
+(ert-deftest agent-shell-idle-event-includes-trigger-and-buffer-test ()
+  "Test that idle event data includes the trigger event and buffer."
+  (with-temp-buffer
+    (let ((agent-shell--state (list (cons :buffer (current-buffer))
+                                    (cons :event-subscriptions nil)
+                                    (cons :idle-timer nil)))
+          (agent-shell-idle-timeout 0.01)
+          (buf (current-buffer))
+          (received nil))
+      (cl-letf (((symbol-function 'agent-shell--state)
+                 (lambda () agent-shell--state)))
+        (agent-shell-subscribe-to
+         :shell-buffer (current-buffer)
+         :event 'idle
+         :on-event (lambda (event) (setq received event)))
+        (agent-shell--start-idle-timer :event 'turn-complete)
+        (sit-for 0.05)
+        (should (equal (map-nested-elt received '(:data :idle-event))
+                       'turn-complete))
+        (should (equal (map-nested-elt received '(:data :buffer))
+                       buf))))))
+
 (ert-deftest agent-shell-dwim-carries-context-to-first-viewport-open-test ()
   "Test `agent-shell--dwim' carries context into deferred viewport open."
   (let ((agent-shell-prefer-viewport-interaction t))
@@ -2159,6 +2286,56 @@ that fallback buffer, potentially starting the new shell in the wrong project."
         (kill-buffer other-buffer))
       (when-let ((buf (get-buffer "*test-restart-new-shell*")))
         (kill-buffer buf)))))
+
+(ert-deftest agent-shell-sort-sessions-by-recency-test ()
+  "Test `agent-shell--sort-sessions-by-recency' ordering."
+  ;; Newest `updatedAt' first.
+  (should (equal (agent-shell--sort-sessions-by-recency
+                  '(((sessionId . "a") (updatedAt . "2024-01-01T00:00:00Z"))
+                    ((sessionId . "b") (updatedAt . "2024-02-01T00:00:00Z"))
+                    ((sessionId . "c") (updatedAt . "2024-01-15T00:00:00Z"))))
+                 '(((sessionId . "b") (updatedAt . "2024-02-01T00:00:00Z"))
+                   ((sessionId . "c") (updatedAt . "2024-01-15T00:00:00Z"))
+                   ((sessionId . "a") (updatedAt . "2024-01-01T00:00:00Z")))))
+
+  ;; Falls back to `createdAt' when `updatedAt' is missing.
+  (should (equal (agent-shell--sort-sessions-by-recency
+                  '(((sessionId . "a") (createdAt . "2024-01-01T00:00:00Z"))
+                    ((sessionId . "b") (updatedAt . "2024-02-01T00:00:00Z"))))
+                 '(((sessionId . "b") (updatedAt . "2024-02-01T00:00:00Z"))
+                   ((sessionId . "a") (createdAt . "2024-01-01T00:00:00Z")))))
+
+  ;; Sessions without either timestamp sort last.
+  (should (equal (agent-shell--sort-sessions-by-recency
+                  '(((sessionId . "a"))
+                    ((sessionId . "b") (updatedAt . "2024-02-01T00:00:00Z"))))
+                 '(((sessionId . "b") (updatedAt . "2024-02-01T00:00:00Z"))
+                   ((sessionId . "a")))))
+
+  ;; Empty input returns empty output.
+  (should (equal (agent-shell--sort-sessions-by-recency '()) '())))
+
+(ert-deftest agent-shell--clean-up-tolerates-mode-change-test ()
+  "Test `kill-buffer' succeeds after the major mode is manually changed.
+
+`kill-buffer-hook' is permanent-local, so the buffer-local
+`agent-shell--clean-up' entry survives a mode change,
+and it must handle that cleanly."
+  (let ((shell-buf (generate-new-buffer " *test-shell*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer shell-buf
+            (setq major-mode 'agent-shell-mode)
+            (setq-local agent-shell--state
+                        (agent-shell--make-state :buffer shell-buf))
+            (add-hook 'kill-buffer-hook #'agent-shell--clean-up nil t)
+            (text-mode))
+          (kill-buffer shell-buf)
+          (should-not (buffer-live-p shell-buf)))
+      (when (buffer-live-p shell-buf)
+        (with-current-buffer shell-buf
+          (remove-hook 'kill-buffer-hook #'agent-shell--clean-up t))
+        (kill-buffer shell-buf)))))
 
 (provide 'agent-shell-tests)
 ;;; agent-shell-tests.el ends here
